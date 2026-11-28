@@ -380,7 +380,7 @@ class irob_rbc_maneuv3r_tracker : public rclcpp::Node{
         carrotMark.color.g = 0.5;
         carrotMark.pose.position.x = pathMsg.poses[current_pose].pose.position.x;
         carrotMark.pose.position.y = pathMsg.poses[current_pose].pose.position.y;
-        carrotMark.pose.position.z = 0.5;
+        carrotMark.pose.position.z = 1.0;
         pubCarrotMark->publish(carrotMark);
 	}
 	
