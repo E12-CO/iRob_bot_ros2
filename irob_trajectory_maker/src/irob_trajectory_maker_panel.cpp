@@ -13,14 +13,17 @@ namespace irob_trajec_maker_panel
 		
 		// Layout : Header
 		{
-			qBoxHeader_ 	= new QVBoxLayout(this);
-			qHeaderLabel_	= new QLabel("Robot Club KMITL  iRob Trajectory Maker");
-			qOpenFileName_ = new QLabel("Current Path File :");
+			qBoxHeader_ 		= new QVBoxLayout(this);
+			qHeaderLabel_		= new QLabel("Robot Club KMITL  iRob Trajectory Maker");
+			qLabelRobotState_	= new QLabel("Status: Disconnected");
+			qOpenFileName_ 		= new QLabel("Current Path File :");
 			
 			qHeaderLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+			qLabelRobotState_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 			qOpenFileName_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 			
 			qBoxHeader_->addWidget(qHeaderLabel_);
+			qBoxHeader_->addWidget(qLabelRobotState_);
 			qBoxHeader_->addWidget(qOpenFileName_);
 		}
 		
@@ -45,22 +48,17 @@ namespace irob_trajec_maker_panel
 			
 			// Robot status
 			qLabelPoseNumber_	= new QLabel("Pose Number: 0");
-			//qLabelPositionX_	= new QLabel("X: 0.0");
-			//qLabelPositionY_	= new QLabel("Y: 0.0");
 			qLabelPosePoints_	= new QLabel("Total Pose points: 0");
-			qLabelRobotState_	= new QLabel("Status: Disconnected");
+			qLabelIrobStatus_	= new QLabel("iRob Status: done");
 			
 			qLabelPoseNumber_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-			//qLabelPositionX_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-			//qLabelPositionY_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 			qLabelPosePoints_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-			qLabelRobotState_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+			qLabelIrobStatus_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 			
 			qBoxActualRobotStatus_->addWidget(qLabelPoseNumber_);
-			//qBoxActualRobotStatus_->addWidget(qLabelPositionX_);
-			//qBoxActualRobotStatus_->addWidget(qLabelPositionY_);
 			qBoxActualRobotStatus_->addWidget(qLabelPosePoints_);
-			qBoxActualRobotStatus_->addWidget(qLabelRobotState_);
+			qBoxActualRobotStatus_->addWidget(qLabelIrobStatus_);
+			
 			
 			qBoxRobotStatus_->addLayout(qBoxActualRobotStatus_);
 			
@@ -78,12 +76,15 @@ namespace irob_trajec_maker_panel
 			qButtonPublishPath_	= new QPushButton("Publish Path");
 			qButtonSavePath_	= new QPushButton("Save Path to file");	
 			qButtonOpenPath_	= new QPushButton("Open Path from file");
+			qButtonEmergency_	= new QPushButton("EMERGENCY STOP!");
+			
+			qButtonEmergency_->setStyleSheet("background-color: #e82e2e; color: white;");
 			
 			qBoxControlBtns_->addWidget(qButtonUndo_);
 			qBoxControlBtns_->addWidget(qButtonPublishPath_);
 			qBoxControlBtns_->addWidget(qButtonSavePath_);
 			qBoxControlBtns_->addWidget(qButtonOpenPath_);
-			
+			qBoxControlBtns_->addWidget(qButtonEmergency_);
 			// Connect buttons to callback
 			QObject::connect(
 				qButtonUndo_,
@@ -111,6 +112,13 @@ namespace irob_trajec_maker_panel
 				&QPushButton::released, 
 				this, 
 				&TrajectoryPanel::vButtonOpenFilePicker
+				);	
+				
+			QObject::connect(
+				qButtonEmergency_,
+				&QPushButton::pressed,
+				this,
+				&TrajectoryPanel::vButtonEmergencyStop
 				);	
 		}
 		
@@ -155,6 +163,17 @@ namespace irob_trajec_maker_panel
 					std::placeholders::_1)
 			);
 		
+		subIrobStatus = nRvizNode->create_subscription<irob_msgs::msg::IrobCmdMsg>(
+				"irob_stat",
+				10,
+				std::bind(
+					&TrajectoryPanel::vIrobStatusCallbackHandler,
+					this,
+					std::placeholders::_1)
+			);
+		
+		pubIrobEmergency = nRvizNode->create_publisher<irob_msgs::msg::IrobCmdMsg>("irob_cmd", 10);
+		
 		// Initialize the timer loop
 		timer_ = nRvizNode->create_wall_timer(
 			std::chrono::milliseconds(1000),
@@ -190,6 +209,14 @@ namespace irob_trajec_maker_panel
 			IsConnected = true;
 		}
 		
+	}
+	
+	void TrajectoryPanel::vIrobStatusCallbackHandler(const irob_msgs::msg::IrobCmdMsg::SharedPtr statusMsg){
+		std::string updateStr;
+		
+		updateStr += "iRob Status: ";
+		updateStr += statusMsg->irobcmd;
+		qLabelIrobStatus_->setText(QString(updateStr.c_str()));
 	}
 	
 	void TrajectoryPanel::vIrobBackendAliveCheck(){
@@ -289,6 +316,15 @@ namespace irob_trajec_maker_panel
 		
 	}
 	
+	void TrajectoryPanel::vButtonEmergencyStop(){
+		RCLCPP_WARN(
+			nRvizNode->get_logger(),
+			"Emergency Stop!"
+		);
+
+		irobEmergencyMsg.irobcmd = "stop";
+		pubIrobEmergency->publish(irobEmergencyMsg);
+	}
 	
 }  
 
