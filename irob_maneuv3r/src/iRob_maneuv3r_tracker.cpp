@@ -591,10 +591,14 @@ class irob_rbc_maneuv3r_tracker : public rclcpp::Node{
 				twist.angular.z = 0.0;
 				rotateIntg = 0.0;
 				f32PrevVelCmd = 0.0f;
+				
+				f32FinalCmdVel = 0.0f;
+				cVelAz = 0.0f;
+				
 				bGoalLocked = false;
 				f32PrevApproachCmdVel = 0.0f;
 				if(irob_cmd == "run"){
-					irob_pub_stat("starting");
+					irob_pub_stat("running");
 					loop_fsm = 1;
 				}
 			}
