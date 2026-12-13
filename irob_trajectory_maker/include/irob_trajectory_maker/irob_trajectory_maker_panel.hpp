@@ -38,6 +38,7 @@ namespace irob_trajec_maker_panel
 			QVBoxLayout*	qBoxHeader_;
 			QLabel* 		qHeaderLabel_;
 			QLabel*			qOpenFileName_;
+			QLabel*			qLabelRobotState_;
 			
 			// Layout : Robot Status and Logo
 			QHBoxLayout*	qBoxRobotStatusLogo_;
@@ -47,10 +48,8 @@ namespace irob_trajec_maker_panel
 			QPixmap*		qLogoPixmap_;
 			QLabel*			qRobotClubIcon_;
 			QLabel*			qLabelPoseNumber_;
-			QLabel*			qLabelPositionX_;
-			QLabel*			qLabelPositionY_;
 			QLabel*			qLabelPosePoints_;
-			QLabel*			qLabelRobotState_;
+			QLabel*			qLabelIrobStatus_;
 			
 			// Layout : Control buttons
 			QVBoxLayout*	qBoxControlBtns_;
@@ -85,6 +84,14 @@ namespace irob_trajec_maker_panel
 			void vIrobBackendAliveCheck();
 			
 			bool IsConnected;
+			
+			// irob status 
+			rclcpp::Subscription<irob_msgs::msg::IrobCmdMsg>::SharedPtr		subIrobStatus;
+			void vIrobStatusCallbackHandler(const irob_msgs::msg::IrobCmdMsg::SharedPtr statusMsg);
+			
+			// Emergency publisher
+			irob_msgs::msg::IrobCmdMsg irobEmergencyMsg;
+			rclcpp::Publisher<irob_msgs::msg::IrobCmdMsg>::SharedPtr  pubIrobEmergency;
 		
 		private Q_SLOTS:
 		
@@ -93,7 +100,7 @@ namespace irob_trajec_maker_panel
 			void vButtonPublishPath();
 			void vButtonSaveFilePicker();
 			void vButtonOpenFilePicker();
-			
+			void vButtonEmergencyStop();
 	};
 	
 }  
