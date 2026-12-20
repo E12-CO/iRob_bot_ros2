@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h> 
+#include <sys/epoll.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -34,6 +35,7 @@
 #define ROS_COMM_TIMEOUT		5 	// consider communication timeout when 5 cycle elapsed (100ms)
 #define VEL_CMD_TIMEOUT			5 	// cmd vel timeout when 5 cycle elapsed (100ms)
 
+#define MAX_MOTOR_CNT           32  // Maximum number of motors
 #define MAX_MOTOR_ID_CNT		8	// Maximum of motor ID grouping for iRob is 8 motors 
 
 // Conversion factor
@@ -83,14 +85,24 @@ class irob_eth_if : public rclcpp::Node{
 		float			f32GearRatio;
 		int32_t			i32WheelId;
 	};
+	
 
-	// Create a vector to store the parameter for each motor
-	std::vector<sMotorParameters> vectMotorParams;
+	// Create a vector to store the parameter for each motor	
+	struct sMotorParameters vectIrobMotorParam[MAX_MOTOR_CNT];
+	std::array<std::atomic<int>, MAX_MOTOR_CNT>               vectI32MotorSocket;
+	std::array<std::atomic<bool>, MAX_MOTOR_CNT>              vectBMotorCanProcessTcp;
+	std::array<std::atomic<uint32_t>, MAX_MOTOR_CNT>          vectU32MotorFsm;
+	std::array<std::atomic<uint32_t>, MAX_MOTOR_CNT>          vectU32MotorConfigFsm;
 	
 	// Shared memory between ROS wall timer and TCP thead
-	std::array<std::atomic<float>, MAX_MOTOR_ID_CNT> velocity_cmd;
-	std::array<std::atomic<float>, MAX_MOTOR_ID_CNT> velocity_feedback;
+	std::array<std::atomic<tRosClientCommand>, MAX_MOTOR_CNT>  tIRobRxPacket,tIrobTxPacket;
+	std::array<std::atomic<float>, MAX_MOTOR_CNT> velocity_cmd;
+	std::array<std::atomic<float>, MAX_MOTOR_CNT> velocity_feedbackTheta, velocity_feedbackOmega;
+	std::array<float, MAX_MOTOR_CNT> f32MotorJointCommand;
+	
 	int32_t i32MaxScannedWheelId;
+	
+	uint32_t u32MotorIndex = 0;
 	
 	// Dedicated Joint state topics for iRob_controller
 	// Sensor publishers
@@ -99,9 +111,14 @@ class irob_eth_if : public rclcpp::Node{
 	// Sensor subscriber
 	rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr	subIrobJointCommand;
 	
+	// Joint state topics for iRob_ETH_Interface
+	// Sensor publishers
+	rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr		pubMotorJointState[32];
+	// Sensor subscriber
+	rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr	subMotorJointCommand[32];
+	
 	// Used in wall timer callback for publishing joint state feedback for irob controller
 	rclcpp::TimerBase::SharedPtr timerJointFb_;
-	
 	
 	
 	irob_eth_if() : Node("iRob_ETH_Interface"){
@@ -111,7 +128,9 @@ class irob_eth_if : public rclcpp::Node{
 			);
 		
 		bool bIsMoreMotor = false;
-		uint32_t u32MotorIndex = 0;
+		
+		// temporary socket file descriptor
+		int i32iRobSocketFd;
 		
 		i32MaxScannedWheelId = -1;
 		
@@ -128,10 +147,10 @@ class irob_eth_if : public rclcpp::Node{
 			}
 				
 			
-			std::stringstream ssMotorInstant;
-			ssMotorInstant << "motor_" << u32MotorIndex;
-			std::string sMotorInstant = ssMotorInstant.str();
-			std::string sParamParent = sMotorInstant + ".";
+			std::stringstream ssMotorInstantName;
+			ssMotorInstantName << "motor_" << u32MotorIndex;
+			std::string sMotorInstantName = ssMotorInstantName.str();
+			std::string sParamParent = sMotorInstantName + ".";
 			
 			sMotorParameters	sParam;
 			
@@ -198,13 +217,13 @@ class irob_eth_if : public rclcpp::Node{
 				i32MaxScannedWheelId = sParam.i32WheelId;
 
 			// Push param into the array
-			vectMotorParams.push_back(sParam);
+			vectIrobMotorParam[u32MotorIndex] = sParam;
 			
 			// Look for duplicates in all array except self
-			for(int i=0; i < vectMotorParams.size() - 1; i++){
+			for(int i=0; i < u32MotorIndex; i++){
 				if(
 					(sParam.i32WheelId != -1) &&
-					(sParam.i32WheelId == vectMotorParams[i].i32WheelId)
+					(sParam.i32WheelId == vectIrobMotorParam[i].i32WheelId)
 				){
 					RCLCPP_ERROR(
 						this->get_logger(),
@@ -217,7 +236,50 @@ class irob_eth_if : public rclcpp::Node{
 					
 				}
 			}
+		    
+		    // Initialize TCP Socket 
+		    i32iRobSocketFd = socket(
+			    AF_INET, 
+			    SOCK_STREAM | SOCK_NONBLOCK,
+			    0
+		    );
+		    
+		    if(i32iRobSocketFd < 0){
+			    RCLCPP_ERROR(
+				    this->get_logger(),
+				    "[%s]Can't create socket!",
+				    sParam.sTopicName.c_str()
+			    );
+			    return;
+		    }
+		    
+
+			// Store the file descriptor 
+			vectI32MotorSocket[u32MotorIndex].store(
+			    i32iRobSocketFd,
+			    std::memory_order_relaxed
+			);
 			
+			// Create topics 
+			pubMotorJointState[u32MotorIndex] = 
+			this->create_publisher<sensor_msgs::msg::JointState>(
+				sParam.sTopicName + "/feedback",
+				10
+			);
+			
+			// Create lambda callback function to subsribe to the joint command
+		    auto lmbdJointCommandCallback =
+			    [this](sensor_msgs::msg::JointState::UniquePtr jointMsg) -> void{
+				    f32MotorJointCommand[u32MotorIndex] = jointMsg->velocity[0] * RAD_S_TO_RPM;
+			    };
+		    
+		    subMotorJointCommand[u32MotorIndex] = 
+			    this->create_subscription<sensor_msgs::msg::JointState>(
+				    sParam.sTopicName + "/command",
+				    10,
+				    lmbdJointCommandCallback
+			    );
+						
 			// Increment to find next motor instant 	
 			u32MotorIndex++;			
 		}while(bIsMoreMotor);
@@ -274,23 +336,13 @@ exitMotorSearch:
 					)
 			);
 		}
-		
-		// Create thread
-		RCLCPP_INFO(
-			this->get_logger(),
-			"Swaping TCP thread..."
+				
+		// spawn TCP thread
+		std::thread tRunner(
+			&irob_eth_if::irob_tcpHandlerThread, 
+			this
 		);
-		
-		for(uint32_t u32Tasks = 0; u32Tasks < u32MotorIndex; u32Tasks++){
-			// spawn TCP thread
-			std::thread tRunner(
-				&irob_eth_if::irob_tcpHandlerTask, 
-				this,
-				vectMotorParams[u32Tasks]
-			);
-			tRunner.detach();
-			
-		}
+		tRunner.detach();
 		
 		RCLCPP_INFO(this->get_logger(), "iRob ETH interface started!");
 	}
@@ -336,11 +388,19 @@ exitMotorSearch:
 	
 	// Runner to send encoder velocity feedback to iRob_controller node via "irob_motor_feedback"
 	void irob_feedback_runner(void){
+		// Handle each motor FSM
+		for(int id=0; id < u32MotorIndex; id++){
+		    irob_processFsm(
+		        id,
+		        vectI32MotorSocket[id].load(std::memory_order_relaxed)
+	        );    
+		}
+		
 		irobJointFeedback.header.stamp = this->get_clock()->now();
 		
 		for(size_t i = 0; i < i32MaxScannedWheelId+1; i++){
-		irobJointFeedback.velocity[i] = 
-			velocity_feedback[i].load(std::memory_order_relaxed);
+		    irobJointFeedback.velocity[i] = 
+			    velocity_feedbackOmega[i].load(std::memory_order_relaxed);
 		}
 		
 		pubIrobJointState->publish(irobJointFeedback);
@@ -368,6 +428,9 @@ exitMotorSearch:
 		uint8_t u8CmdRw,
 		uint8_t u8CmdLen
 		){
+		
+		tCommandPacket->u8RbcHeader[0] = 'R';
+		tCommandPacket->u8RbcHeader[1] = 'B';
 		
 		tCommandPacket->regBit.bType 	= u8CmdType;
 		tCommandPacket->regBit.bIndex	= u8CmdIdx;
@@ -401,584 +464,656 @@ exitMotorSearch:
 		return write(i32ConnectionFd, (unsigned char*)&tCommandPacket->u8RbcHeader[0], u8Length);
 	}
 	
-	// Thread that handling iRob_ETH connection, initialization, configuration and safety.
+	// Thread that handling iRob_ETH connection
 	// Spawn by the number of motor configured in the YAML parameter 
-	void irob_tcpHandlerTask(sMotorParameters sParameterData){
-		// socket file descriptor
-		int i32iRobSocketFd;
-		
-		// received byte in socket buffer
-		int i32RxBytes = -1;
-		bool bCanProcessRead = false;
-		
-		// error return
-		int ret;
-		
-		// Sensor publishers
-		rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr		pubMotorJointState;
-		sensor_msgs::msg::JointState	motorJointFeedback;
-		// Sensor subscriber
-		rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr	subMotorJointCommand;
-		
-		// Communication buffer
-		tRosClientCommand tRbcTxPacket;// Buffer for sending to the iRob ETH
-		tRosClientCommand tRbcRxPacket;// Buffer for receiving packet from iRob ETH
-		
-		rclcpp::Duration 	dControlSendDuration(0, 10000000U);// 0.01 sec -> 100Hz
-		rclcpp::Time   		tControlTick(0, 0);
-		// Holds the Joint command (motor speed)
-		float 	f32MotorJointCommand;
-		
-		// FSM 
-		unsigned int u32iRobEthFsm = eIROB_STATE_INIT;
-		unsigned int u32iRobEthFsmRejmp = eIROB_STATE_INIT;
-		unsigned int u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
-		
-		
+	void irob_tcpHandlerThread(){
+	    struct epoll_event ev, events[MAX_MOTOR_CNT];
+	    int i32EpollFd, i32ActiveFdCounts;
+	    
 		RCLCPP_INFO(
 			this->get_logger(),
-			"[%s]Spawning thread with IP %s",
-			sParameterData.sTopicName.c_str(),
-			sParameterData.sIpAddress.c_str()
+			"Spawning TCP thread..."
 		);
-		
-		// Initialize TCP Socket 
-		i32iRobSocketFd = socket(
-			AF_INET, 
-			SOCK_STREAM | SOCK_NONBLOCK,
-			0
-		);
-		
-		if(i32iRobSocketFd < 0){
-			RCLCPP_ERROR(
-				this->get_logger(),
-				"[%s]Can't create socket!",
-				sParameterData.sTopicName.c_str()
-			);
+	    
+	    // create epoll 
+	    i32EpollFd = epoll_create1(0);
+	    if(i32EpollFd == -1){
+	        RCLCPP_ERROR(
+	            this->get_logger(),
+	            "[TCP]: Error ! Can't create epoll!"
+	        );
+	        std::raise(SIGTERM);
 			return;
-		}
+	    }
+	    
+	    ev.events = EPOLLIN;// epoll only response to the incoming data
+	    // register file descriptor of each motor to the epoll
+	    for(int i = 0; i < u32MotorIndex; i++){
+	        ev.data.fd = vectI32MotorSocket[i].load(std::memory_order_relaxed);
+	        if(
+	            epoll_ctl(
+	                i32EpollFd,
+	                EPOLL_CTL_ADD,
+	                ev.data.fd,
+	                &ev
+	            ) == -1
+	        ){
+	            RCLCPP_ERROR(
+	                this->get_logger(),
+	                "[TCP]: Error ! Can't add file descriptor for %s !",
+	                vectIrobMotorParam[i].sTopicName
+	            );
+	            std::raise(SIGTERM);
+			    return;	            
+	        }
+	    }
+	    
+	    // Start the e_poll loop
+	    while(1){
+	        i32ActiveFdCounts = 
+	            epoll_wait(
+	                i32EpollFd,
+	                events,
+	                MAX_MOTOR_CNT,
+	                -1
+	            );
+	    
+	        if(i32ActiveFdCounts == -1){
+	            RCLCPP_ERROR(
+	                this->get_logger(),
+	                "[TCP]: Error ! epoll wait failure!"
+	            );
+	            std::raise(SIGTERM);
+			    return;	  
+	        }
+	        
+	        // Loop through each active FDs
+	        for(int j = 0; j < i32ActiveFdCounts; j ++){
+	            // Lookup the motor from the active FD
+	            // then handle the TCP reception
+	            for(int k = 0; k < MAX_MOTOR_CNT; k++){
+	                if(events[j].data.fd == vectI32MotorSocket[k].load(std::memory_order_relaxed)){
+//	                    RCLCPP_DEBUG(
+//	                        this->get_logger(),
+//	                        "[TCP]: Handling FD of motor_%d",
+//	                        k
+//	                    );    
+	          
+	                    // Handle the data reception 
+	                    irob_protocalReceiver(
+	                        k,
+	                        events[j].data.fd
+	                    );
+	                    
+	                }  
+	            }
+	            
+	        }
+	    
+	    }
+	    
+	    RCLCPP_WARN(
+			this->get_logger(),
+			"[TCP]: Terminating TCP thread"
+		);
+	    
+	}
+	
+	void irob_protocalReceiver(int motor_index, int motor_fd){
+	    int i32RxBytes;
+	    int ret; 
+	    bool bCanProcessRead;
+	    tRosClientCommand tRbcRxPacket;// Buffer for receiving packet from iRob ETH
+	    
+	    ioctl(
+			motor_fd,
+			FIONREAD,
+			&i32RxBytes
+		);
 		
-		struct sockaddr_in	sIRobSocketAddr;
-		sIRobSocketAddr.sin_family	= AF_INET;
-		sIRobSocketAddr.sin_port	= htons(IROB_TCP_PORT);
-		sIRobSocketAddr.sin_addr.s_addr =
-			inet_addr(sParameterData.sIpAddress.c_str());
-			
-		
-		// Create the Joint state publisher for motor feedback
-		pubMotorJointState = 
-			this->create_publisher<sensor_msgs::msg::JointState>(
-				sParameterData.sTopicName + "/feedback",
-				10
+		if(i32RxBytes >= 4){
+			RCLCPP_DEBUG(
+				this->get_logger(),
+				"Motor [%d] Received %d bytes!",
+				motor_index, i32RxBytes
 			);
-		
-		motorJointFeedback.header.frame_id 	= sParameterData.sTopicName;
-		motorJointFeedback.name.push_back(sParameterData.sTopicName);
-		motorJointFeedback.position.resize(1);
-		motorJointFeedback.velocity.resize(1);
-		
-		// Create lambda callback function to subsribe to the joint command
-		auto lmbdJointCommandCallback =
-			[this, &f32MotorJointCommand](sensor_msgs::msg::JointState::UniquePtr jointMsg) -> void{
-				f32MotorJointCommand = jointMsg->velocity[0] * RAD_S_TO_RPM;
-			};
-		
-		subMotorJointCommand = 
-			this->create_subscription<sensor_msgs::msg::JointState>(
-				sParameterData.sTopicName + "/command",
-				10,
-				lmbdJointCommandCallback
-			);	
 			
-		tControlTick = this->get_clock()->now();	
-		
-		while(1){
-			
-			ioctl(
-				i32iRobSocketFd,
-				FIONREAD,
-				&i32RxBytes
+			ret = read(
+				motor_fd,
+				(unsigned char*)&tRbcRxPacket.u8RbcHeader[0],
+				i32RxBytes
 			);
 			
-			if(i32RxBytes >= 4){
+			// Get the current can-process flag
+			bCanProcessRead = vectBMotorCanProcessTcp[motor_index].load(std::memory_order_relaxed);
+			
+			// Check the return header before allow to set the flag
+			if(
+				(tRbcRxPacket.u8RbcHeader[0] != 'J') ||
+				(tRbcRxPacket.u8RbcHeader[1] != 'B')
+			){
+				bCanProcessRead = false;
+			}else{
 				RCLCPP_DEBUG(
-					this->get_logger(),
-					"Received %d bytes!",
-					i32RxBytes
+				    this->get_logger(),
+				    "Motor [%d] Received valid packet!",
+				    motor_index
 				);
 				
-				ret = read(
-					i32iRobSocketFd,
-					(unsigned char*)&tRbcRxPacket.u8RbcHeader[0],
-					i32RxBytes
-				);
-				
-				// Check the return header before allow to set the flag
+				// Intercept the feedback data
 				if(
-					(tRbcRxPacket.u8RbcHeader[0] != 'J') ||
-					(tRbcRxPacket.u8RbcHeader[1] != 'B')
+					(tRbcRxPacket.regBit.bType 	== eCOMMAND_CONTROL) &&
+					(tRbcRxPacket.regBit.bIndex == eCONTROL_CTRL_FEEDBACK) &&
+					(tRbcRxPacket.regBit.bRW 	== eRW_READ)
 				){
-					bCanProcessRead = false;
+					// Joint state in
+					// Position -> rad
+					// Velocity -> rad/s
+					velocity_feedbackTheta[motor_index].store(
+					    *(float *)&tRbcRxPacket.u8InDataPtr[0] * ENCODER_COUNT_FACTOR,
+					    std::memory_order_relaxed
+					);
+					
+					velocity_feedbackOmega[motor_index].store(
+					    *(float *)&tRbcRxPacket.u8InDataPtr[4] * RPM_TO_RAD_S,
+					    std::memory_order_relaxed  
+					);
+
+					//bCanProcessRead = false;
 				}else{
-					
-					// TODO : Intercept the feedback data
-					if(
-						(tRbcRxPacket.regBit.bType 	== eCOMMAND_CONTROL) &&
-						(tRbcRxPacket.regBit.bIndex == eCONTROL_CTRL_FEEDBACK) &&
-						(tRbcRxPacket.regBit.bRW 	== eRW_READ)
-					){
-						// Joint state in
-						// Position -> rad
-						// Velocity -> rad/s
-						motorJointFeedback.position[0] = 
-							*(float *)&tRbcRxPacket.u8InDataPtr[0] * ENCODER_COUNT_FACTOR;
-						
-						motorJointFeedback.velocity[0] = 
-							*(float *)&tRbcRxPacket.u8InDataPtr[4] * RPM_TO_RAD_S;
-							
-						motorJointFeedback.header.stamp = this->get_clock()->now();
-						
-						if(sParameterData.i32WheelId != -1){
-							velocity_feedback[sParameterData.i32WheelId].store(
-								motorJointFeedback.velocity[0],
-								std::memory_order_relaxed
-							);
-						}
-					
-						pubMotorJointState->publish(motorJointFeedback);
-						
-						bCanProcessRead = false;
-					}else{
-						if(bCanProcessRead == false)
-							bCanProcessRead = true;
-					}
+					if(bCanProcessRead == false)
+						bCanProcessRead = true;
+                    
+                    tIRobRxPacket[motor_index].store(
+				        tRbcRxPacket,
+				        std::memory_order_relaxed
+				    );
+                    
 				}
 				
-				//i32RxBytes = 0;
+				// store the can-process flag
+				vectBMotorCanProcessTcp[motor_index].store(
+				    bCanProcessRead,
+				    std::memory_order_relaxed
+                );
 			}
 			
-			switch(u32iRobEthFsm){
-				case eIROB_STATE_INIT: // Initialize state
-				{
-					// Connect to the iRob ETH
-					connect(
-						i32iRobSocketFd,
-						(struct sockaddr *)&sIRobSocketAddr,
-						sizeof(sIRobSocketAddr)
-					);
-					
-					// Setup the header
-					tRbcTxPacket.u8RbcHeader[0] = 'R';
-					tRbcTxPacket.u8RbcHeader[1] = 'B';
-					
-					// Reset the can process flag
-					bCanProcessRead = false;
-					
-					// Reset the configuration FSM to the first command
-					u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
-					
-					u32iRobEthFsm = eIROB_STATE_W8CONNECT;
-					u32iRobEthFsmRejmp = eIROB_STATE_W8CONNECT;
-				}				
-				break;	
-					
-				case eIROB_STATE_W8CONNECT: // Wait for TCP connection to the iRob ETH
-				{
-					if(!irob_isConnectedToIrob(i32iRobSocketFd)){
-						u32iRobEthFsm = eIROB_STATE_INIT;
-						break;
-					}
-					
-					// Read the ePARAM_CTRL_STAT to chech if the iRob ETH is configured
-					irob_protocolSetup(
-						&tRbcTxPacket,
-						eCOMMAND_PARAM,
-						ePARAM_CTRL_STAT,
-						eRW_READ,
-						sizeof(uint8_t)
-					);
-					
-					// Prepare to query state
-					u32iRobEthFsm = eIROB_STATE_QUERY;
-					
-					// Try to send the command to check the connection status
-					if(
-						ret = irob_protocolWrite(i32iRobSocketFd, &tRbcTxPacket),
-						(ret < 0)
-					){
-						if(errno != EAGAIN){
-							RCLCPP_ERROR(
-								this->get_logger(),
-								"[%s]Error protocol tx for ePARAM_CTRL_STAT with code %d",
-								sParameterData.sTopicName.c_str(),
-								errno
-							);
-							
-							// TODO : Find a better way to handle this error 
-							// Try to reconnect 
-							u32iRobEthFsm = eIROB_STATE_INIT;
-						}
-					}
-					
-					// Timestamping the tick
-					tControlTick = this->get_clock()->now();
-					
-				}
-				break;
+		}
+	    
+	}
+	
+	void irob_processFsm(int motor_index, int motor_fd){
+	    int ret;
+	    uint32_t u32iRobEthFsm, u32iRobConfigFsm;
+	    bool bCanProcessRead;
+	    tRosClientCommand tRbcTxPacket,tRbcRxPacket;// Buffer for sending to the iRob ETH
+	    struct sMotorParameters tempIrobMotorParam;
+	    
+	    sensor_msgs::msg::JointState	motorJointFeedback;
+
+	    // Recall FSM variable
+	    u32iRobEthFsm = 
+	        vectU32MotorFsm[motor_index].load(std::memory_order_relaxed);
+	    u32iRobConfigFsm =
+	        vectU32MotorConfigFsm[motor_index].load(std::memory_order_relaxed);
+	        
+	    // Recall the transmitted and received packet
+	    tRbcTxPacket = tIrobTxPacket[motor_index].load(std::memory_order_relaxed);
+	    tRbcRxPacket = tIRobRxPacket[motor_index].load(std::memory_order_relaxed);    
+	        
+	    // Recall can-process variable
+	    bCanProcessRead = 
+	        vectBMotorCanProcessTcp[motor_index].load(std::memory_order_relaxed);
+	   
+	    // Recall the parameters
+	    tempIrobMotorParam = vectIrobMotorParam[motor_index];
+	   
+	    RCLCPP_DEBUG(
+	        this->get_logger(),
+	        "[FSM]: Handing [%s] State %d",
+	        tempIrobMotorParam.sTopicName.c_str(),
+	        u32iRobEthFsm
+	    );
+	   
+	    switch(u32iRobEthFsm){
+			case eIROB_STATE_INIT: // Initialize state
+			{
+			    struct sockaddr_in	sIRobSocketAddr;
+			    sIRobSocketAddr.sin_family	= AF_INET;
+		        sIRobSocketAddr.sin_port	= htons(IROB_TCP_PORT);
+		        sIRobSocketAddr.sin_addr.s_addr =
+			        inet_addr(tempIrobMotorParam.sIpAddress.c_str());
+			    
+			    // Making the initial connection
+			    connect(
+				    motor_fd,
+				    (struct sockaddr *)&sIRobSocketAddr,
+				    sizeof(sIRobSocketAddr)
+	        	);
+			
+			
+				// Reset the can process flag
+				bCanProcessRead = false;
 				
-				case eIROB_STATE_QUERY: // Query the configuration status of the control parameters (KPIDFF, MinMax, Encoder CPR and Gear ratio) 
-				{
-					if(
-						(this->get_clock()->now() - tControlTick)
-						> dControlSendDuration 
-					){
-						u32iRobEthFsm = eIROB_STATE_W8CONNECT;
-							break;
-					}else{
-						if(bCanProcessRead == false)
-							break;
-					}
-					
-					bCanProcessRead = false;// Clear the can read flag
-					
-					// Check if the iRob ETH is configured
-					// 1. Check if the return packet is valid
-					if(irob_protocolReturnValidate(&tRbcTxPacket, &tRbcRxPacket)){
-						RCLCPP_INFO(
-							this->get_logger(),
-							"[%s]ParamStatus 0x%X",
-							sParameterData.sTopicName.c_str(),
-							((tParameterStatus *)&tRbcRxPacket.u8InDataPtr[0])->u8ParamStat
-						);
-						// 2. Parse the data bit to check the parameter is not configured
-						if(((tParameterStatus *)&tRbcRxPacket.u8InDataPtr[0])->u8ParamStat != 0xFF){
-							RCLCPP_INFO(
-								this->get_logger(),
-								"[%s]iRob ETH of %s is not configured, configure it now...",
-								sParameterData.sTopicName.c_str(),
-								sParameterData.sTopicName.c_str()
-							);
-							
-
-						}else{
-							RCLCPP_INFO(
-								this->get_logger(),
-								"[%s]iRob ETH of %s is configured, reconfigure it anyway",
-								sParameterData.sTopicName.c_str(),
-								sParameterData.sTopicName.c_str()
-							);
-							
-						}
-
-						//jump to the configure state
-						u32iRobEthFsm = eIROB_STATE_CONFIGURE;
-						
-					}else{
+				// Reset the configuration FSM to the first command
+				u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
+				
+				u32iRobEthFsm = eIROB_STATE_W8CONNECT;
+			}				
+			break;	
+				
+			case eIROB_STATE_W8CONNECT: // Wait for TCP connection to the iRob ETH
+			{
+				if(!irob_isConnectedToIrob(motor_fd)){
+					u32iRobEthFsm = eIROB_STATE_INIT;
+					break;
+				}
+				
+				// Read the ePARAM_CTRL_STAT to chech if the iRob ETH is configured
+				irob_protocolSetup(
+					&tRbcTxPacket,
+					eCOMMAND_PARAM,
+					ePARAM_CTRL_STAT,
+					eRW_READ,
+					sizeof(uint8_t)
+				);
+				
+				// Prepare to query state
+				u32iRobEthFsm = eIROB_STATE_QUERY;
+				
+				// Try to send the command to check the connection status
+				if(
+					ret = irob_protocolWrite(motor_fd, &tRbcTxPacket),
+					(ret < 0)
+				){
+					if(errno != EAGAIN){
 						RCLCPP_ERROR(
 							this->get_logger(),
-							"[%s]Error return packet cmd mismatch the command packet!",
-							sParameterData.sTopicName.c_str()
+							"[%s]Error protocol tx for ePARAM_CTRL_STAT with code %d",
+							tempIrobMotorParam.sTopicName.c_str(),
+							errno
 						);
 						
-						// Send it back to retry 
-						u32iRobEthFsm = eIROB_STATE_W8CONNECT;
+						// TODO : Find a better way to handle this error 
+						// Try to reconnect 
+						u32iRobEthFsm = eIROB_STATE_INIT;
 					}
-					
 				}
-				break;
 				
-				case eIROB_STATE_CONFIGURE: // Configure all of the control parameters
-				{
-					
-					// Configure the following parameters. Load it from the YAML to the iRob ETH
-					// - Ki, Ki, Kd, Kff
-					// - Control min, Control max
-					// - Encoder count per revolution (CPR)
-					// - Gear ratio
-					// - Control loop rate
-					// - Control loop enable
-					
-					switch(u32iRobConfigFsm){
-						case ePARAM_CTRL_KPIDFF:// Setup PID and feedforward gain
-						{	
-							// Copy data from ROS parameter struct to the TX packet 
-							
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-								sParameterData.f32SpeedKp;
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x04) = 
-								sParameterData.f32SpeedKi;
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x08) = 
-								sParameterData.f32SpeedKd;
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x0C) = 
-								sParameterData.f32SpeedKff;
-							
-							irob_protocolSetup(
-								&tRbcTxPacket,
-								eCOMMAND_PARAM,
-								ePARAM_CTRL_KPIDFF,
-								eRW_WRITE,
-								PARAM_KPIDFF_SIZE
-							);
-							
-							// Expected to configure the control min max on the next cycle
-							u32iRobConfigFsm = ePARAM_CTRL_MINMAX;
-							
-						}
-						break;
-						
-						case ePARAM_CTRL_MINMAX:// Setup control input min/max
-						{
-							// Copy data from ROS parameter struct to the TX packet 
-							
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-								sParameterData.f32SpeedMin;
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x04) = 
-								sParameterData.f32SpeedMax;
-							
-							irob_protocolSetup(
-								&tRbcTxPacket,
-								eCOMMAND_PARAM,
-								ePARAM_CTRL_MINMAX,
-								eRW_WRITE,
-								PARAM_CTRL_MINMAX
-							);
-							
-							// Expected to configure the encoder cpr on the next cycle
-							u32iRobConfigFsm = ePARAM_CTRL_ENC_CPR;
-						}
-						break;
-						
-						case ePARAM_CTRL_ENC_CPR:// Setup encoder CPR
-						{
-							// Copy data from ROS parameter struct to the TX packet 
-							
-							*(uint32_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-								sParameterData.u32EncoderCpr;
-							
-							irob_protocolSetup(
-								&tRbcTxPacket,
-								eCOMMAND_PARAM,
-								ePARAM_CTRL_ENC_CPR,
-								eRW_WRITE,
-								PARAM_ENCCPR_SIZE
-							);
-							
-							// Expected to configure the gear ratio on the next cycle
-							u32iRobConfigFsm = ePARAM_CTRL_GEAR_RATIO;
-						}
-						break;
-						
-						case ePARAM_CTRL_GEAR_RATIO:// Setup gear ration
-						{
-							// Copy data from ROS parameter struct to the TX packet 
-							
-							*(float *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-								sParameterData.f32GearRatio;
-							
-							irob_protocolSetup(
-								&tRbcTxPacket,
-								eCOMMAND_PARAM,
-								ePARAM_CTRL_GEAR_RATIO,
-								eRW_WRITE,
-								PARAM_GRRATIO_SIZE
-							);
-							
-							// Configuration finished, commit the parameter
-							u32iRobConfigFsm = eCONTROL_CTRL_LOOP_RATE;
-						}
-						break;
-						
-						case eCONTROL_CTRL_LOOP_RATE:// Setup control loop rate
-						{	
-							// Copy data from ROS parameter struct to the TX packet 
-							if(sParameterData.sLoopRate == "50HZ"){
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_50HZ;
-							}else if(sParameterData.sLoopRate == "100HZ"){
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_100HZ;
-							}else if(sParameterData.sLoopRate == "250HZ"){
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_250HZ;
-							}else if(sParameterData.sLoopRate == "500HZ"){
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_500HZ;
-							}else if(sParameterData.sLoopRate == "1KHZ"){
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_1KHZ;
-							}else if(sParameterData.sLoopRate == "2KHZ"){
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_2KHZ;
-							}else{
-								RCLCPP_WARN(
-									this->get_logger(),
-									"[%s]Warning : Unknown loop rate : %s ! Default to 50Hz",
-									sParameterData.sTopicName.c_str(),
-									sParameterData.sLoopRate.c_str()
-								);
-								
-								*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
-									eLOOP_RATE_50HZ;
-							}
-
-							irob_protocolSetup(
-								&tRbcTxPacket,
-								eCOMMAND_CONTROL,
-								eCONTROL_CTRL_LOOP_RATE,
-								eRW_WRITE,
-								sizeof(uint8_t)
-							);
-							
-							// Configuration finished, commit the parameter
-							u32iRobConfigFsm = eCONTROL_CTRL_ON_OFF;
-						}
-						break;
-						
-						case eCONTROL_CTRL_ON_OFF:// Enable control loop
-						{
-							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 1;
-							
-							irob_protocolSetup(
-								&tRbcTxPacket,
-								eCOMMAND_CONTROL,
-								eCONTROL_CTRL_ON_OFF,
-								eRW_WRITE,
-								sizeof(uint8_t)
-							);
-							
-							u32iRobConfigFsm = 127;
-						}
-						break;
-					}
-					
-					// We will wait for the protocol reply on the next state
-					u32iRobEthFsm = eIROB_STATE_W8CONFIGURE;
-					
-					// Send out the configuration command
-					if(
-						ret = irob_protocolWrite(i32iRobSocketFd, &tRbcTxPacket),
-						(ret < 0)
-					){
-						if(errno != EAGAIN){
-							RCLCPP_ERROR(
-								this->get_logger(),
-								"[%s]Error protocol tx for ePARAM_CTRL_STAT with code %d",
-								sParameterData.sTopicName.c_str(),
-								errno
-							);
-							
-							// TODO : Find a better way to handle this error 
-							// Try to reconnect 
-							u32iRobEthFsm = eIROB_STATE_INIT;
-						}
-					}					
-				}
-				break;
+				// Timestamping the tick
+				//tControlTick = this->get_clock()->now();
 				
-				case eIROB_STATE_W8CONFIGURE: // Wait for the conrol parameter to transfer to the iRob ETH and we get acknowledge back
-				{
+			}
+			break;
+			
+			case eIROB_STATE_QUERY: // Query the configuration status of the control parameters (KPIDFF, MinMax, Encoder CPR and Gear ratio) 
+			{
+//				if(
+//					(this->get_clock()->now() - tControlTick)
+//					> dControlSendDuration 
+//				){
+//					u32iRobEthFsm = eIROB_STATE_W8CONNECT;
+//						break;
+//				}else{
 					if(bCanProcessRead == false)
 						break;
-					
-					bCanProcessRead = false;// Clear the can read flag
-					
-					// Catch the invalid acknowledgement 
-					if(!irob_protocolReturnValidate(&tRbcTxPacket, &tRbcRxPacket)){
-						// If not valid, retry it again
-						u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
-						u32iRobEthFsm = eIROB_STATE_CONFIGURE;
-						break;
-					}
-					
-					// Check if we need to continue sending the control parameters to the iRob ETH
-					if(u32iRobConfigFsm != 127){
-						u32iRobEthFsm = eIROB_STATE_CONFIGURE;
-						
-					}else{
-						// Reset the config fsm back to start just in case for the next re-config
-						u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
-						
-						// Jump to run state
-						u32iRobEthFsm = eIROB_STATE_RUN;
-						
+//				}
+				
+				bCanProcessRead = false;// Clear the can read flag
+				
+				// Check if the iRob ETH is configured
+				// 1. Check if the return packet is valid
+				if(irob_protocolReturnValidate(&tRbcTxPacket, &tRbcRxPacket)){
+					RCLCPP_INFO(
+						this->get_logger(),
+						"[%s]ParamStatus 0x%X",
+						tempIrobMotorParam.sTopicName.c_str(),
+						((tParameterStatus *)&tRbcRxPacket.u8InDataPtr[0])->u8ParamStat
+					);
+					// 2. Parse the data bit to check the parameter is not configured
+					if(((tParameterStatus *)&tRbcRxPacket.u8InDataPtr[0])->u8ParamStat != 0xFF){
 						RCLCPP_INFO(
 							this->get_logger(),
-							"[%s]Configuration process completed! Rechecking the param status",
-							sParameterData.sTopicName.c_str()
+							"[%s]iRob ETH of %s is not configured, configure it now...",
+							tempIrobMotorParam.sTopicName.c_str(),
+							tempIrobMotorParam.sTopicName.c_str()
 						);
+						
+
+					}else{
+						RCLCPP_INFO(
+							this->get_logger(),
+							"[%s]iRob ETH of %s is configured, reconfigure it anyway",
+							tempIrobMotorParam.sTopicName.c_str(),
+							tempIrobMotorParam.sTopicName.c_str()
+						);
+						
 					}
+
+					//jump to the configure state
+					u32iRobEthFsm = eIROB_STATE_CONFIGURE;
 					
+				}else{
+					RCLCPP_ERROR(
+						this->get_logger(),
+						"[%s]Error return packet cmd mismatch the command packet!",
+						tempIrobMotorParam.sTopicName.c_str()
+					);
+					
+					// Send it back to retry 
+					u32iRobEthFsm = eIROB_STATE_W8CONNECT;
 				}
-				break;
 				
-				case eIROB_STATE_RUN:// Actively send the setpoint
-				{
-					if(
-						(this->get_clock()->now() - tControlTick)
-						> dControlSendDuration 
-					){
-						// Timestamping the tick
-						tControlTick = this->get_clock()->now();
+			}
+			break;
+			
+			case eIROB_STATE_CONFIGURE: // Configure all of the control parameters
+			{
+				
+				// Configure the following parameters. Load it from the YAML to the iRob ETH
+				// - Ki, Ki, Kd, Kff
+				// - Control min, Control max
+				// - Encoder count per revolution (CPR)
+				// - Gear ratio
+				// - Control loop rate
+				// - Control loop enable
+				
+				switch(u32iRobConfigFsm){
+					case ePARAM_CTRL_KPIDFF:// Setup PID and feedforward gain
+					{	
+						// Copy data from ROS parameter struct to the TX packet 
 						
-						if(!irob_isConnectedToIrob(i32iRobSocketFd)){
-							RCLCPP_ERROR(
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+							tempIrobMotorParam.f32SpeedKp;
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x04) = 
+							tempIrobMotorParam.f32SpeedKi;
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x08) = 
+							tempIrobMotorParam.f32SpeedKd;
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x0C) = 
+							tempIrobMotorParam.f32SpeedKff;
+						
+						irob_protocolSetup(
+							&tRbcTxPacket,
+							eCOMMAND_PARAM,
+							ePARAM_CTRL_KPIDFF,
+							eRW_WRITE,
+							PARAM_KPIDFF_SIZE
+						);
+						
+						// Expected to configure the control min max on the next cycle
+						u32iRobConfigFsm = ePARAM_CTRL_MINMAX;
+						
+					}
+					break;
+					
+					case ePARAM_CTRL_MINMAX:// Setup control input min/max
+					{
+						// Copy data from ROS parameter struct to the TX packet 
+						
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+							tempIrobMotorParam.f32SpeedMin;
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x04) = 
+							tempIrobMotorParam.f32SpeedMax;
+						
+						irob_protocolSetup(
+							&tRbcTxPacket,
+							eCOMMAND_PARAM,
+							ePARAM_CTRL_MINMAX,
+							eRW_WRITE,
+							PARAM_CTRL_MINMAX
+						);
+						
+						// Expected to configure the encoder cpr on the next cycle
+						u32iRobConfigFsm = ePARAM_CTRL_ENC_CPR;
+					}
+					break;
+					
+					case ePARAM_CTRL_ENC_CPR:// Setup encoder CPR
+					{
+						// Copy data from ROS parameter struct to the TX packet 
+						
+						*(uint32_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+							tempIrobMotorParam.u32EncoderCpr;
+						
+						irob_protocolSetup(
+							&tRbcTxPacket,
+							eCOMMAND_PARAM,
+							ePARAM_CTRL_ENC_CPR,
+							eRW_WRITE,
+							PARAM_ENCCPR_SIZE
+						);
+						
+						// Expected to configure the gear ratio on the next cycle
+						u32iRobConfigFsm = ePARAM_CTRL_GEAR_RATIO;
+					}
+					break;
+					
+					case ePARAM_CTRL_GEAR_RATIO:// Setup gear ration
+					{
+						// Copy data from ROS parameter struct to the TX packet 
+						
+						*(float *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+							tempIrobMotorParam.f32GearRatio;
+						
+						irob_protocolSetup(
+							&tRbcTxPacket,
+							eCOMMAND_PARAM,
+							ePARAM_CTRL_GEAR_RATIO,
+							eRW_WRITE,
+							PARAM_GRRATIO_SIZE
+						);
+						
+						// Configuration finished, commit the parameter
+						u32iRobConfigFsm = eCONTROL_CTRL_LOOP_RATE;
+					}
+					break;
+					
+					case eCONTROL_CTRL_LOOP_RATE:// Setup control loop rate
+					{	
+						// Copy data from ROS parameter struct to the TX packet 
+						if(tempIrobMotorParam.sLoopRate == "50HZ"){
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_50HZ;
+						}else if(tempIrobMotorParam.sLoopRate == "100HZ"){
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_100HZ;
+						}else if(tempIrobMotorParam.sLoopRate == "250HZ"){
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_250HZ;
+						}else if(tempIrobMotorParam.sLoopRate == "500HZ"){
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_500HZ;
+						}else if(tempIrobMotorParam.sLoopRate == "1KHZ"){
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_1KHZ;
+						}else if(tempIrobMotorParam.sLoopRate == "2KHZ"){
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_2KHZ;
+						}else{
+							RCLCPP_WARN(
 								this->get_logger(),
-								"[%s]iRob ETH disconnected! Reconnecting...",
-								sParameterData.sTopicName.c_str()
+								"[%s]Warning : Unknown loop rate : %s ! Default to 50Hz",
+								tempIrobMotorParam.sTopicName.c_str(),
+								tempIrobMotorParam.sLoopRate.c_str()
 							);
-							u32iRobEthFsm = eIROB_STATE_INIT;
-							break;
-						}
-						
-						if(sParameterData.i32WheelId != -1)
-							f32MotorJointCommand = 
-								velocity_cmd[sParameterData.i32WheelId].load(std::memory_order_relaxed);
-						
-						// Copy the received joint command from topic 
-						*(float *)(&tRbcTxPacket.u8InDataPtr + 0x00) = f32MotorJointCommand;
 							
+							*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 
+								eLOOP_RATE_50HZ;
+						}
+
 						irob_protocolSetup(
 							&tRbcTxPacket,
 							eCOMMAND_CONTROL,
-							eCONTROL_CTRL_SETPOINT,
+							eCONTROL_CTRL_LOOP_RATE,
 							eRW_WRITE,
-							sizeof(float)
+							sizeof(uint8_t)
 						);
 						
-						// Send out the setpoint command
-						if(
-							ret = irob_protocolWrite(i32iRobSocketFd, &tRbcTxPacket),
-							(ret < 0)
-						){
-							if(errno != EAGAIN){
-								RCLCPP_ERROR(
-									this->get_logger(),
-									"[%s]Error protocol tx for eCONTROL_CTRL_SETPOINT with code %d",
-									sParameterData.sTopicName.c_str(),
-									errno
-								);
-								
-								// TODO : Find a better way to handle this error 
-							}
-						}
-						
+						// Configuration finished, commit the parameter
+						u32iRobConfigFsm = eCONTROL_CTRL_ON_OFF;
 					}
-
+					break;
+					
+					case eCONTROL_CTRL_ON_OFF:// Enable control loop
+					{
+						*(uint8_t *)(tRbcTxPacket.u8InDataPtr + 0x00) = 1;
+						
+						irob_protocolSetup(
+							&tRbcTxPacket,
+							eCOMMAND_CONTROL,
+							eCONTROL_CTRL_ON_OFF,
+							eRW_WRITE,
+							sizeof(uint8_t)
+						);
+						
+						u32iRobConfigFsm = 127;
+					}
+					break;
 				}
-				break;
 				
+				// We will wait for the protocol reply on the next state
+				u32iRobEthFsm = eIROB_STATE_W8CONFIGURE;
+				
+				// Send out the configuration command
+				if(
+					ret = irob_protocolWrite(motor_fd, &tRbcTxPacket),
+					(ret < 0)
+				){
+					if(errno != EAGAIN){
+						RCLCPP_ERROR(
+							this->get_logger(),
+							"[%s]Error protocol tx for ePARAM_CTRL_STAT with code %d",
+							tempIrobMotorParam.sTopicName.c_str(),
+							errno
+						);
+						
+						// TODO : Find a better way to handle this error 
+						// Try to reconnect 
+						u32iRobEthFsm = eIROB_STATE_INIT;
+					}
+				}					
+			}
+			break;
+			
+			case eIROB_STATE_W8CONFIGURE: // Wait for the conrol parameter to transfer to the iRob ETH and we get acknowledge back
+			{
+				if(bCanProcessRead == false)
+					break;
+				
+				bCanProcessRead = false;// Clear the can read flag
+				
+				// Catch the invalid acknowledgement 
+				if(!irob_protocolReturnValidate(&tRbcTxPacket, &tRbcRxPacket)){
+					// If not valid, retry it again
+					u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
+					u32iRobEthFsm = eIROB_STATE_CONFIGURE;
+					break;
+				}
+				
+				// Check if we need to continue sending the control parameters to the iRob ETH
+				if(u32iRobConfigFsm != 127){
+					u32iRobEthFsm = eIROB_STATE_CONFIGURE;
+					
+				}else{
+					// Reset the config fsm back to start just in case for the next re-config
+					u32iRobConfigFsm = ePARAM_CTRL_KPIDFF;
+					
+					// Jump to run state
+					u32iRobEthFsm = eIROB_STATE_RUN;
+					
+					RCLCPP_INFO(
+						this->get_logger(),
+						"[%s]Configuration process completed! Rechecking the param status",
+						tempIrobMotorParam.sTopicName.c_str()
+					);
+				}
 				
 			}
+			break;
 			
+			case eIROB_STATE_RUN:// Actively send the setpoint
+			{
+
+			    if(!irob_isConnectedToIrob(motor_fd)){
+				    RCLCPP_ERROR(
+					    this->get_logger(),
+					    "[%s]iRob ETH disconnected! Reconnecting...",
+					    tempIrobMotorParam.sTopicName.c_str()
+				    );
+				    u32iRobEthFsm = eIROB_STATE_INIT;
+				    break;
+			    }
+			    
+			    if(tempIrobMotorParam.i32WheelId != -1)
+				    f32MotorJointCommand[motor_index] = 							velocity_cmd[motor_fd].load(std::memory_order_relaxed);
+			    
+			    // Copy the received joint command from topic 
+			    *(float *)(&tRbcTxPacket.u8InDataPtr + 0x00) = f32MotorJointCommand[motor_index];
+				    
+			    irob_protocolSetup(
+				    &tRbcTxPacket,
+				    eCOMMAND_CONTROL,
+				    eCONTROL_CTRL_SETPOINT,
+				    eRW_WRITE,
+				    sizeof(float)
+			    );
+			    
+			    // Send out the setpoint command
+			    if(
+				    ret = irob_protocolWrite(motor_fd, &tRbcTxPacket),
+				    (ret < 0)
+			    ){
+				    if(errno != EAGAIN){
+					    RCLCPP_ERROR(
+						    this->get_logger(),
+						    "[%s]Error protocol tx for eCONTROL_CTRL_SETPOINT with code %d",
+						    tempIrobMotorParam.sTopicName.c_str(),
+						    errno
+					    );
+					    
+					    // TODO : Find a better way to handle this error 
+				    }
+			    }
+			    
+			    motorJointFeedback.header.frame_id 	= tempIrobMotorParam.sTopicName;
+		        motorJointFeedback.name.push_back(tempIrobMotorParam.sTopicName);
+		        motorJointFeedback.position.resize(1);
+		        motorJointFeedback.velocity.resize(1);
+		        
+		        motorJointFeedback.position[0] = velocity_feedbackTheta[motor_index].load(std::memory_order_relaxed);
+			    motorJointFeedback.velocity[0] = velocity_feedbackOmega[motor_index].load(std::memory_order_relaxed);
+			    
+			    // Publish motor feedback
+			    pubMotorJointState[motor_index]->publish(motorJointFeedback);
+
+			}
+			break;
+
 		}
 		
-		RCLCPP_WARN(
-			this->get_logger(),
-			"[%s]Terminating TCP thread of %s",
-			sParameterData.sTopicName.c_str(),
-			sParameterData.sTopicName.c_str()
-		);
-	}
+		// Update the FSM variable 
+        vectU32MotorFsm[motor_index].store(
+            u32iRobEthFsm,
+            std::memory_order_relaxed
+        );
+        vectU32MotorConfigFsm[motor_index].store(
+            u32iRobConfigFsm,
+            std::memory_order_relaxed
+        );
+        
+        // Save the previous TX'd 
+        tIrobTxPacket[motor_index].store(
+            tRbcTxPacket,
+            std::memory_order_relaxed
+        );  
+        
+        // Update can-process variable
+	    vectBMotorCanProcessTcp[motor_index].store(
+	        bCanProcessRead,    
+	        std::memory_order_relaxed
+        );
+        
+	}// irob_processFsm
 	
 };
 
@@ -986,6 +1121,6 @@ int main(int argc, char **argv){
 	rclcpp::init(argc, argv);
 	auto irobIF {std::make_shared<irob_eth_if>()};
 	rclcpp::spin(irobIF);
-	//close(irobIF->i32iRobSocketFd);
+
 	rclcpp::shutdown();
 }
