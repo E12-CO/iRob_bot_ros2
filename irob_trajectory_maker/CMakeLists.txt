@@ -10,6 +10,17 @@ find_package(ament_cmake_python REQUIRED)
 find_package(pluginlib REQUIRED)
 
 # iRob packages
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
+find_package(tf2_sensor_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(irob_msgs REQUIRED)
 
 # Check for rViz package and will ignore the front panel if rViz not found
@@ -50,6 +61,39 @@ if(rviz_common_FOUND)
 	pluginlib_export_plugin_description_file(rviz_common rviz_common_plugins.xml)
 
 endif()
+
+set(iRob_dependencies
+	rclcpp
+	rclcpp_components
+	geometry_msgs
+	tf2
+	tf2_ros
+	tf2_geometry_msgs
+	tf2_sensor_msgs
+	nav_msgs
+	visualization_msgs
+	sensor_msgs
+	irob_msgs
+	std_msgs
+)
+
+add_executable(iRob_trajectory_maker
+	src/irob_trajectory_maker.cpp
+)
+
+target_link_libraries(
+	iRob_trajectory_maker
+)
+
+ament_target_dependencies(
+	iRob_trajectory_maker
+	${iRob_dependencies}
+)
+
+install(
+ TARGETS iRob_trajectory_maker
+ DESTINATION lib/${PROJECT_NAME}
+)
 
 # Install python scripts
 ament_python_install_package(${PROJECT_NAME})
