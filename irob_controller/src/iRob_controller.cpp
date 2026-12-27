@@ -102,7 +102,7 @@ class irob_rbc_ctrl : public rclcpp::Node{
 		get_parameter("robot_length", robot_irob_param_t.robot_width);
 		
 		declare_parameter("wheel_radius", 0.01f);
-		get_parameter("robot_length", robot_irob_param_t.robot_wheel_radius);
+		get_parameter("wheel_radius", robot_irob_param_t.robot_wheel_radius);
 		
 		declare_parameter("gear_ratio", 1.0f);
 		get_parameter("gear_ratio", robot_irob_param_t.robot_gear_ratio);
