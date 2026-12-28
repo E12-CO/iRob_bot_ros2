@@ -67,9 +67,9 @@ class irob_trajectory_maker : public rclcpp::Node{
         
         declare_parameter("map_frame_id", "map");
         
-        declare_parameter("path_density", 80);// default 40 pts/meter 
+        declare_parameter("path_density", 40);// default 40 points/meter 
         get_parameter("path_density", u32PathDensity);
-        declare_parameter("ma_window_size", 50);// default is 20 samples window size 
+        declare_parameter("ma_window_size", 20);// default is 20 samples window size 
         get_parameter("ma_window_size", u32MAWindowSize);
         
         // RViz path preview publisher        
@@ -363,28 +363,59 @@ class irob_trajectory_maker : public rclcpp::Node{
         
     void irob_pathSmoother(uint32_t ma_samples){
         uint32_t u32DataPts, u32NData, u32Npoints;
-
+        int32_t n;
         u32DataPts = tInterpolatedPose.size();
+        
+        if((u32DataPts >> 1) < ma_samples){
+            // scale ma_sample down on small data points
+            ma_samples = u32DataPts >> 1;
+        }
         
         tSmoothedPose.resize(u32DataPts);
         
-        for(uint32_t n = 0; n < u32DataPts; n++){
+        // Forward filter
+        for(n = 0; n < u32DataPts; n++){
             // Dynamically widening and narrowing the sample window 
-            if((n+ma_samples) > (u32DataPts - 1)){
+            if((n+ma_samples) > (u32DataPts - 1)){// n-4, n-3, n-2, n-1, n
                 u32NData = u32DataPts - n;
-            }else if(n < ma_samples){
+            }else if(n < ma_samples){ // 0, 1, 2, 3, 4...
                 u32NData = n + 1;
             } 
             
             for(u32Npoints = 0; u32Npoints < u32NData; u32Npoints++){
-                tSmoothedPose[n].f64X += tInterpolatedPose[n+u32Npoints].f64X;
-                tSmoothedPose[n].f64Y += tInterpolatedPose[n+u32Npoints].f64Y;
-            }
-            
+                    tSmoothedPose[n].f64X += tInterpolatedPose[n+u32Npoints].f64X;
+                    tSmoothedPose[n].f64Y += tInterpolatedPose[n+u32Npoints].f64Y;
+                }    
+
             tSmoothedPose[n].f64X = tSmoothedPose[n].f64X / ((double)u32NData);
-            tSmoothedPose[n].f64Y = tSmoothedPose[n].f64Y  / ((double)u32NData);
+            tSmoothedPose[n].f64Y = tSmoothedPose[n].f64Y / ((double)u32NData);
             tSmoothedPose[n].f64Az = tInterpolatedPose[n].f64Az; 
         }
+        
+        // Backward filter
+        n = u32DataPts - 1;
+        do{
+            // Dynamically widening and narrowing the sample window 
+            if((n+ma_samples) > (u32DataPts - 1)){// n-4, n-3, n-2, n-1, n
+                u32NData = u32DataPts - n;
+            }else if(n < ma_samples){ // 0, 1, 2, 3, 4...
+                u32NData = n + 1;
+            } 
+            
+            for(u32Npoints = 0; u32Npoints < u32NData; u32Npoints++){
+                tSmoothedPose[n].f64X += tSmoothedPose[n-u32Npoints].f64X;
+                tSmoothedPose[n].f64Y += tSmoothedPose[n-u32Npoints].f64Y;
+            }    
+
+            // u32NData + 1 because we have to count the data added during the forward filter
+            tSmoothedPose[n].f64X = tSmoothedPose[n].f64X / ((double)u32NData + 1);
+            tSmoothedPose[n].f64Y = tSmoothedPose[n].f64Y / ((double)u32NData + 1);
+            //tSmoothedPose[n].f64Az = tInterpolatedPose[n].f64Az; 
+            
+            n--;
+        }while(n>-1);
+
+        
     }    
         
     void irob_generateInterpolatedPath(){
