@@ -556,24 +556,22 @@ class irob_trajectory_maker : public rclcpp::Node{
 
             getline(csvFileHandler, parseStr, '\n');
             
-            RCLCPP_INFO(
-                this->get_logger(),
-                "csv header : %s",
-                parseStr.c_str()
-            );  
+            if(
+                (parseStr.find("x") == std::string::npos) ||
+                (parseStr.find("y") == std::string::npos) ||
+                (parseStr.find("yaw") == std::string::npos)
+            ){
+                RCLCPP_ERROR(
+                    this->get_logger(),
+                    "CSV header malformed!"
+                );
+                
+                csvFileHandler.close();
+                return;
+            }
             
-//            if(
-//                (getline(csvFileHandler, parseStr, ','), parseStr.find("x") == std::string::npos) ||
-//                (getline(csvFileHandler, parseStr, ','), parseStr.find("y") == std::string::npos) ||
-//                (getline(csvFileHandler, parseStr, ','), parseStr.find("yaw") == std::string::npos)
-//            ){
-//                RCLCPP_ERROR(
-//                    this->get_logger(),
-//                    "CSV header malformed!"
-//                );
-//                
-//                return;
-//            }
+            // Reset previous poses
+            poseArray.poses.clear();
             
             while(getline(csvFileHandler, parseStr, '\n')){
                 posXStr = parseStr.substr(0, parseStr.find(',') - 1);
@@ -590,6 +588,8 @@ class irob_trajectory_maker : public rclcpp::Node{
                     
                 poseArray.poses.push_back(tempPose);
             }
+            
+            csvFileHandler.close();
             
             irob_generateInterpolatedPath();
         }else{
