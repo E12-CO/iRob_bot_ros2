@@ -4,7 +4,7 @@
 #include <cmath>
 #include <string>
 #include <iostream>
-
+#include <fstream>
 
 // ROS2 RCLCPP
 #include <rclcpp/rclcpp.hpp>
@@ -59,6 +59,10 @@ class irob_trajectory_maker : public rclcpp::Node{
     
     uint32_t panelReportFsm;
     
+    std::string pathCSVName;
+    
+    std::fstream csvFileHandler;
+    
     irob_trajectory_maker() : Node("iRob_trajectory_maker"){
         RCLCPP_INFO(
             this->get_logger(),
@@ -74,7 +78,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         
         // RViz path preview publisher        
         pubLinearReviewPath = 
-            create_publisher<nav_msgs::msg::Path>("interoplated_path", 10);      
+            create_publisher<nav_msgs::msg::Path>("interpolated_path", 10);      
         
         pubSmoothPreviewPath =
             create_publisher<nav_msgs::msg::Path>("smooth_path", 10);
@@ -136,6 +140,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         
     }
     
+    // Callback to receive pose message from RViz
     void irob_poseCallback(const geometry_msgs::msg::PoseStamped::SharedPtr posePointMsg){
         RCLCPP_INFO(
             this->get_logger(),
@@ -149,6 +154,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         irob_generateInterpolatedPath();
     }
     
+    // Callback to receive poses array message from game play or planner node
     void irob_pathCallback(const nav_msgs::msg::Path::SharedPtr pathPointMsg){
         if(pathPointMsg->poses.size() < 2){
             RCLCPP_ERROR(
@@ -166,10 +172,10 @@ class irob_trajectory_maker : public rclcpp::Node{
         
         // Copy poses to internal buffer
         poseArray.poses = pathPointMsg->poses;
-        
-        
+        irob_generateInterpolatedPath();
     }
     
+    // RViz panel communication callback
     void irob_panelCallback(const irob_msgs::msg::IrobCmdMsg::SharedPtr panelMsg){
         std::string panelCommand, panelData;
         
@@ -222,9 +228,23 @@ class irob_trajectory_maker : public rclcpp::Node{
             
         }else if(panelCommand == "save"){
             // Save pose operation
+            RCLCPP_INFO(
+                this->get_logger(),
+                "Saving the waypoint pose..."
+            );
+            
+            pathCSVName = panelData;
+            irob_createCSV();
             
         }else if(panelCommand == "open"){
             // Open pose operation
+            RCLCPP_INFO(
+                this->get_logger(),
+                "Opening the waypoint pose..."
+            );
+            
+            pathCSVName = panelData;
+            irob_readCSV();
             
         }else{
             RCLCPP_ERROR(
@@ -235,6 +255,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         
     }
     
+    // RViz panel communication task
     void irob_panelTimer(){
         switch(panelReportFsm){
             case 0:
@@ -265,12 +286,14 @@ class irob_trajectory_maker : public rclcpp::Node{
         pubSmoothPreviewPath->publish(smoothPathMsg);
     }
     
+    // Helper function for converting Quaternion to Euler yaw
     double irob_quatToYaw(geometry_msgs::msg::Quaternion quatMsg){
         tf2::Quaternion tfQuat;
         tf2::convert(quatMsg, tfQuat);
         return tf2::getYaw(tfQuat);
     }
     
+    // Helper function for converting Euler yaw to Quaternion
     geometry_msgs::msg::Quaternion irob_yawToQuat(double yaw){
         tf2::Quaternion tfQuat;
         geometry_msgs::msg::Quaternion quatMsg;
@@ -279,6 +302,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         return quatMsg;    
     }
     
+    // Helper funtion for calculating dstance between two points
     double irob_eucledeanDistance(
         geometry_msgs::msg::Pose    poseBegin,
         geometry_msgs::msg::Pose    poseEnd
@@ -290,6 +314,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         );
     }
     
+    // Path interpolation function
     void irob_pointInterpolator(
         geometry_msgs::msg::Pose    poseBegin,
         geometry_msgs::msg::Pose    poseEnd,
@@ -361,6 +386,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         );
     }    
         
+   // Path smoother function (Forward-Backward Moving average)     
     void irob_pathSmoother(uint32_t ma_samples){
         uint32_t u32DataPts, u32NData, u32Npoints;
         int32_t n;
@@ -410,7 +436,6 @@ class irob_trajectory_maker : public rclcpp::Node{
             // u32NData + 1 because we have to count the data added during the forward filter
             tSmoothedPose[n].f64X = tSmoothedPose[n].f64X / ((double)u32NData + 1);
             tSmoothedPose[n].f64Y = tSmoothedPose[n].f64Y / ((double)u32NData + 1);
-            //tSmoothedPose[n].f64Az = tInterpolatedPose[n].f64Az; 
             
             n--;
         }while(n>-1);
@@ -418,6 +443,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         
     }    
         
+    // Support function to interpolate the path     
     void irob_generateInterpolatedPath(){
         geometry_msgs::msg::PoseStamped     tempPose;
         tempPose.header.frame_id = "map";
@@ -464,6 +490,7 @@ class irob_trajectory_maker : public rclcpp::Node{
         
     }
     
+    // Support function to smooth the path
     void irob_generateSmoothPath(){
         geometry_msgs::msg::PoseStamped     tempPose;
         tempPose.header.frame_id = "map";
@@ -488,7 +515,91 @@ class irob_trajectory_maker : public rclcpp::Node{
         );
         
         
-    }    
+    }   
+    
+    // Helper function to write CSV
+    void irob_createCSV(){
+        csvFileHandler.open(pathCSVName, std::ios::in | std::ios::out | std::ios::trunc);
+        if(csvFileHandler.is_open()){
+            csvFileHandler << "x,y,yaw\n";// Write the CSV header
+            // write each pose to the file
+            for(const auto& eachPose : poseArray.poses){
+                csvFileHandler << std::fixed << std::setprecision(3) << eachPose.pose.position.x;
+                csvFileHandler << ",";
+                csvFileHandler << std::fixed << std::setprecision(3) << eachPose.pose.position.y;
+                csvFileHandler << ",";
+                csvFileHandler << std::fixed << std::setprecision(3) << irob_quatToYaw(eachPose.pose.orientation);
+                csvFileHandler << "\n";
+            }
+            
+            csvFileHandler.close();
+        }else{
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "Can't open file \"%s\" for write!",
+                pathCSVName.c_str()
+            );
+        }
+    }
+    
+    // Helper function to read CSV
+    void irob_readCSV(){
+        std::string parseStr, posXStr, posYStr, posYawStr;
+        geometry_msgs::msg::PoseStamped tempPose;
+        tempPose.header.frame_id = "map";
+        tempPose.header.stamp = this->get_clock()->now();
+        
+        csvFileHandler.open(pathCSVName);
+        
+        if(csvFileHandler.is_open()){
+            // Read and validate the header
+
+            getline(csvFileHandler, parseStr, '\n');
+            
+            RCLCPP_INFO(
+                this->get_logger(),
+                "csv header : %s",
+                parseStr.c_str()
+            );  
+            
+//            if(
+//                (getline(csvFileHandler, parseStr, ','), parseStr.find("x") == std::string::npos) ||
+//                (getline(csvFileHandler, parseStr, ','), parseStr.find("y") == std::string::npos) ||
+//                (getline(csvFileHandler, parseStr, ','), parseStr.find("yaw") == std::string::npos)
+//            ){
+//                RCLCPP_ERROR(
+//                    this->get_logger(),
+//                    "CSV header malformed!"
+//                );
+//                
+//                return;
+//            }
+            
+            while(getline(csvFileHandler, parseStr, '\n')){
+                posXStr = parseStr.substr(0, parseStr.find(',') - 1);
+                parseStr = parseStr.substr(parseStr.find(',') + 1);// Skip
+                posYStr = parseStr.substr(0, parseStr.find(',') - 1);
+                parseStr = parseStr.substr(parseStr.find(',') + 1);// Skip
+                posYawStr = parseStr;
+
+                // Convert string to double and push it 
+                tempPose.pose.position.x = std::stof(posXStr);
+                tempPose.pose.position.y = std::stof(posYStr);
+                tempPose.pose.orientation = 
+                    irob_yawToQuat(std::stof(posYawStr));
+                    
+                poseArray.poses.push_back(tempPose);
+            }
+            
+            irob_generateInterpolatedPath();
+        }else{
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "Can't open file \"%s\" for read!",
+                pathCSVName.c_str()
+            );
+        }
+    }     
         
 };
 
